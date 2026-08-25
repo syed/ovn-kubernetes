@@ -44,6 +44,14 @@ type lbConfig struct {
 	internalTrafficLocal bool
 	// indicates if this LB is configuring service of type NodePort.
 	hasNodePort bool
+
+	// trafficDistribution: PreferSameZone/PreferClose support
+	preferSameZone    bool
+	zoneHintEndpoints map[string]util.LBEndpoints // zone name -> endpoints from Hints.ForZones
+
+	// trafficDistribution: PreferSameNode support
+	preferSameNode    bool
+	nodeHintEndpoints map[string]util.LBEndpoints // node name -> endpoints from Hints.ForNodes
 }
 
 func makeNodeSwitchTargetIPs(node string, clusterEntry util.LBEndpointEntry, c *lbConfig) (targetIPsV4, targetIPsV6 []string, v4Changed, v6Changed bool) {
@@ -131,6 +139,7 @@ var protos = []corev1.Protocol{
 // - services with host-network endpoints
 // - services with ExternalTrafficPolicy=Local
 // - services with InternalTrafficPolicy=Local
+// - services with trafficDistribution set (PreferSameZone, PreferSameNode, PreferClose)
 //
 // Template LBs will be created for
 //   - services with NodePort set but *without* ExternalTrafficPolicy=Local or
@@ -151,6 +160,18 @@ func buildServiceLBConfigs(service *corev1.Service, endpointSlices []*discovery.
 		klog.Warningf("Failed to get endpoints for service %s/%s during LB config build: %v",
 			service.Namespace, service.Name, err)
 	}
+
+	preferSameZone := util.ServiceHasTrafficDistributionPreferSameZone(service)
+	preferSameNode := util.ServiceHasTrafficDistributionPreferSameNode(service)
+	var portToZoneHintEndpoints util.PortToZoneToLBEndpoints
+	var portToNodeHintEndpoints util.PortToNodeToLBEndpoints
+	if preferSameZone {
+		portToZoneHintEndpoints = util.GetZoneHintEndpointsForService(endpointSlices, service)
+	}
+	if preferSameNode {
+		portToNodeHintEndpoints = util.GetNodeHintEndpointsForService(endpointSlices, service, nodes)
+	}
+
 	for _, svcPort := range service.Spec.Ports {
 		svcPortKey := util.GetServicePortKey(svcPort.Protocol, svcPort.Name)
 		clusterEndpoints := portToClusterEndpoints[svcPortKey]
@@ -158,6 +179,9 @@ func buildServiceLBConfigs(service *corev1.Service, endpointSlices []*discovery.
 		if nodeEndpoints == nil {
 			nodeEndpoints = make(map[string]util.LBEndpoints)
 		}
+		zoneHintEndpoints := portToZoneHintEndpoints[svcPortKey]
+		nodeHintEndpoints := portToNodeHintEndpoints[svcPortKey]
+
 		// if ExternalTrafficPolicy or InternalTrafficPolicy is local, then we need to do things a bit differently
 		externalTrafficLocal := util.ServiceExternalTrafficPolicyLocal(service)
 		internalTrafficLocal := util.ServiceInternalTrafficPolicyLocal(service)
@@ -175,10 +199,14 @@ func buildServiceLBConfigs(service *corev1.Service, endpointSlices []*discovery.
 				externalTrafficLocal: externalTrafficLocal,
 				internalTrafficLocal: false, // always false for non-ClusterIPs
 				hasNodePort:          true,
+				preferSameZone:       preferSameZone,
+				zoneHintEndpoints:    zoneHintEndpoints,
+				preferSameNode:       preferSameNode,
+				nodeHintEndpoints:    nodeHintEndpoints,
 			}
-			// Only "plain" NodePort services (no ETP, no affinity timeout)
+			// Only "plain" NodePort services (no ETP, no affinity timeout, no trafficDistribution)
 			// can use load balancer templates.
-			if !useLBGroup || !useTemplates || externalTrafficLocal || needsAffinityTimeout {
+			if !useLBGroup || !useTemplates || externalTrafficLocal || needsAffinityTimeout || preferSameZone || preferSameNode {
 				perNodeConfigs = append(perNodeConfigs, nodePortLBConfig)
 			} else {
 				templateConfigs = append(templateConfigs, nodePortLBConfig)
@@ -219,12 +247,17 @@ func buildServiceLBConfigs(service *corev1.Service, endpointSlices []*discovery.
 			externalTrafficLocal: false, // always false for ClusterIPs
 			internalTrafficLocal: internalTrafficLocal,
 			hasNodePort:          false,
+			preferSameZone:       preferSameZone,
+			zoneHintEndpoints:    zoneHintEndpoints,
+			preferSameNode:       preferSameNode,
+			nodeHintEndpoints:    nodeHintEndpoints,
 		}
 
 		// Normally, the ClusterIP LB is global (on all node switches and routers),
 		// unless any of the following are true:
 		// - Any of the endpoints are host-network
 		// - ETP=local service backed by non-local-host-networked endpoints
+		// - trafficDistribution is set (PreferSameZone, PreferSameNode, or PreferClose)
 		//
 		// In that case, we need to create per-node LBs.
 		ips := []string{}
@@ -232,7 +265,7 @@ func buildServiceLBConfigs(service *corev1.Service, endpointSlices []*discovery.
 			ips = append(ips, ep.V4IPs...)
 			ips = append(ips, ep.V6IPs...)
 		}
-		if hasHostEndpoints(ips, netInfo) || internalTrafficLocal {
+		if hasHostEndpoints(ips, netInfo) || internalTrafficLocal || preferSameZone || preferSameNode {
 			perNodeConfigs = append(perNodeConfigs, clusterIPConfig)
 		} else {
 			clusterConfigs = append(clusterConfigs, clusterIPConfig)
@@ -660,8 +693,38 @@ func buildPerNodeLBs(service *corev1.Service, configs []lbConfig, nodes []nodeIn
 					routerV4targets = append(routerV4targets, joinHostsPort(routerV4TargetIPs, entry.Port)...)
 					routerV6targets = append(routerV6targets, joinHostsPort(routerV6TargetIPs, entry.Port)...)
 
-					switchV4targets = append(switchV4targets, joinHostsPort(entry.V4IPs, entry.Port)...)
-					switchV6targets = append(switchV6targets, joinHostsPort(entry.V6IPs, entry.Port)...)
+					if cfg.preferSameZone && node.topologyZone != "" {
+						filteredV4 := entry.V4IPs
+						filteredV6 := entry.V6IPs
+						if zoneEps, ok := cfg.zoneHintEndpoints[node.topologyZone]; ok {
+							zoneEntry := zoneEps.GetEntryByPort(entry.Port)
+							if len(zoneEntry.V4IPs) > 0 {
+								filteredV4 = zoneEntry.V4IPs
+							}
+							if len(zoneEntry.V6IPs) > 0 {
+								filteredV6 = zoneEntry.V6IPs
+							}
+						}
+						switchV4targets = append(switchV4targets, joinHostsPort(filteredV4, entry.Port)...)
+						switchV6targets = append(switchV6targets, joinHostsPort(filteredV6, entry.Port)...)
+					} else if cfg.preferSameNode {
+						filteredV4 := entry.V4IPs
+						filteredV6 := entry.V6IPs
+						if nodeEps, ok := cfg.nodeHintEndpoints[node.name]; ok {
+							nodeEntry := nodeEps.GetEntryByPort(entry.Port)
+							if len(nodeEntry.V4IPs) > 0 {
+								filteredV4 = nodeEntry.V4IPs
+							}
+							if len(nodeEntry.V6IPs) > 0 {
+								filteredV6 = nodeEntry.V6IPs
+							}
+						}
+						switchV4targets = append(switchV4targets, joinHostsPort(filteredV4, entry.Port)...)
+						switchV6targets = append(switchV6targets, joinHostsPort(filteredV6, entry.Port)...)
+					} else {
+						switchV4targets = append(switchV4targets, joinHostsPort(entry.V4IPs, entry.Port)...)
+						switchV6targets = append(switchV6targets, joinHostsPort(entry.V6IPs, entry.Port)...)
+					}
 
 					switchV4LocalTargets = append(switchV4LocalTargets, joinHostsPort(switchV4TargetIPs, entry.Port)...)
 					switchV6LocalTargets = append(switchV6LocalTargets, joinHostsPort(switchV6TargetIPs, entry.Port)...)
