@@ -986,6 +986,159 @@ func buildNodeLBEndpointEntry(service *corev1.Service, portNumber int32, endpoin
 	return nodeLBEndpoints, nil
 }
 
+// PortToZoneToLBEndpoints maps service port keys to zone names and their load balancer endpoints.
+// Used for trafficDistribution: PreferSameZone/PreferClose, where endpoints are filtered by
+// EndpointSlice Hints.ForZones.
+type PortToZoneToLBEndpoints map[string]map[string]LBEndpoints
+
+// groupEndpointsByZoneHint organizes endpoints by their Hints.ForZones zone names.
+// An endpoint with multiple ForZones entries appears in each zone's list.
+// Endpoints without hints are skipped.
+func groupEndpointsByZoneHint(endpoints []discoveryv1.Endpoint) map[string][]discoveryv1.Endpoint {
+	zoneEndpoints := map[string][]discoveryv1.Endpoint{}
+	for _, endpoint := range endpoints {
+		if endpoint.Hints == nil {
+			continue
+		}
+		for _, forZone := range endpoint.Hints.ForZones {
+			zoneEndpoints[forZone.Name] = append(zoneEndpoints[forZone.Name], endpoint)
+		}
+	}
+	return zoneEndpoints
+}
+
+// groupEndpointsByNodeHint organizes endpoints by their Hints.ForNodes node names.
+// An endpoint with multiple ForNodes entries appears in each node's list.
+// Endpoints without hints are skipped.
+func groupEndpointsByNodeHint(endpoints []discoveryv1.Endpoint) map[string][]discoveryv1.Endpoint {
+	nodeEndpoints := map[string][]discoveryv1.Endpoint{}
+	for _, endpoint := range endpoints {
+		if endpoint.Hints == nil {
+			continue
+		}
+		for _, forNode := range endpoint.Hints.ForNodes {
+			nodeEndpoints[forNode.Name] = append(nodeEndpoints[forNode.Name], endpoint)
+		}
+	}
+	return nodeEndpoints
+}
+
+// buildZoneLBEndpointEntry creates a per-zone mapping of load balancer endpoint entries for a single target port.
+// Uses Hints.ForZones to determine which endpoints belong to which zone.
+func buildZoneLBEndpointEntry(service *corev1.Service, portNumber int32, endpoints []discoveryv1.Endpoint) (map[string]LBEndpointEntry, error) {
+	zoneLBEndpoints := map[string]LBEndpointEntry{}
+
+	zoneEndpoints := groupEndpointsByZoneHint(endpoints)
+	for zone, zoneEps := range zoneEndpoints {
+		lbe, err := buildLBEndpointEntry(service, portNumber, zoneEps)
+		if err != nil {
+			klog.Warningf("Failed to build zone endpoints for zone %s port %d: %v", zone, portNumber, err)
+			continue
+		}
+		zoneLBEndpoints[zone] = lbe
+	}
+
+	if len(zoneLBEndpoints) == 0 {
+		return zoneLBEndpoints, fmt.Errorf("empty zone lb endpoints")
+	}
+	return zoneLBEndpoints, nil
+}
+
+// buildNodeHintLBEndpointEntry creates a per-node mapping of load balancer endpoint entries for a single target port.
+// Uses Hints.ForNodes to determine which endpoints are hinted for which node.
+// Only nodes present in the provided node set are included.
+func buildNodeHintLBEndpointEntry(service *corev1.Service, portNumber int32, endpoints []discoveryv1.Endpoint, nodes sets.Set[string]) (map[string]LBEndpointEntry, error) {
+	nodeLBEndpoints := map[string]LBEndpointEntry{}
+
+	nodeEndpoints := groupEndpointsByNodeHint(endpoints)
+	for node, nodeEps := range nodeEndpoints {
+		if !nodes.Has(node) {
+			continue
+		}
+		lbe, err := buildLBEndpointEntry(service, portNumber, nodeEps)
+		if err != nil {
+			klog.Warningf("Failed to build node-hint endpoints for node %s port %d: %v", node, portNumber, err)
+			continue
+		}
+		nodeLBEndpoints[node] = lbe
+	}
+
+	if len(nodeLBEndpoints) == 0 {
+		return nodeLBEndpoints, fmt.Errorf("empty node-hint lb endpoints")
+	}
+	return nodeLBEndpoints, nil
+}
+
+// GetZoneHintEndpointsForService extracts zone-hint-based endpoints from EndpointSlices.
+// It returns a map of service port keys to zone-keyed endpoint maps, using Hints.ForZones.
+func GetZoneHintEndpointsForService(endpointSlices []*discoveryv1.EndpointSlice, service *corev1.Service) PortToZoneToLBEndpoints {
+	zoneEndpoints := make(PortToZoneToLBEndpoints)
+
+	forEachEndpointPort(endpointSlices, service, func(slicePortKey string, targetPortNumber int32, endpointList []discoveryv1.Endpoint) {
+		zoneEntries, err := buildZoneLBEndpointEntry(service, targetPortNumber, endpointList)
+		if err == nil {
+			for zone, entry := range zoneEntries {
+				if zoneEndpoints[slicePortKey] == nil {
+					zoneEndpoints[slicePortKey] = map[string]LBEndpoints{}
+				}
+				zoneEndpoints[slicePortKey][zone] = append(zoneEndpoints[slicePortKey][zone], entry)
+			}
+		}
+	})
+
+	return zoneEndpoints
+}
+
+// GetNodeHintEndpointsForService extracts node-hint-based endpoints from EndpointSlices.
+// It returns a map of service port keys to node-keyed endpoint maps, using Hints.ForNodes.
+func GetNodeHintEndpointsForService(endpointSlices []*discoveryv1.EndpointSlice, service *corev1.Service, nodes sets.Set[string]) PortToNodeToLBEndpoints {
+	nodeHintEndpoints := make(PortToNodeToLBEndpoints)
+
+	forEachEndpointPort(endpointSlices, service, func(slicePortKey string, targetPortNumber int32, endpointList []discoveryv1.Endpoint) {
+		nodeEntries, err := buildNodeHintLBEndpointEntry(service, targetPortNumber, endpointList, nodes)
+		if err == nil {
+			for node, entry := range nodeEntries {
+				if nodeHintEndpoints[slicePortKey] == nil {
+					nodeHintEndpoints[slicePortKey] = map[string]LBEndpoints{}
+				}
+				nodeHintEndpoints[slicePortKey][node] = append(nodeHintEndpoints[slicePortKey][node], entry)
+			}
+		}
+	})
+
+	return nodeHintEndpoints
+}
+
+// forEachEndpointPort iterates over parsed endpoint slices and calls fn for each
+// valid (service-port-key, target-port-number, endpoint-list) combination.
+func forEachEndpointPort(endpointSlices []*discoveryv1.EndpointSlice, service *corev1.Service,
+	fn func(slicePortKey string, targetPortNumber int32, endpointList []discoveryv1.Endpoint)) {
+
+	te := newTargetEndpoints(endpointSlices)
+
+	validServicePortKeys := map[string]bool{}
+	if service != nil {
+		for _, servicePort := range service.Spec.Ports {
+			validServicePortKeys[GetServicePortKey(servicePort.Protocol, servicePort.Name)] = true
+		}
+	}
+
+	for portName, protocolMap := range te {
+		for protocol, portNumberMap := range protocolMap {
+			slicePortKey := GetServicePortKey(protocol, portName)
+			if service != nil && !validServicePortKeys[slicePortKey] {
+				continue
+			}
+
+			portNumbers := slices.Collect(maps.Keys(portNumberMap))
+			slices.Sort(portNumbers)
+			for _, targetPortNumber := range portNumbers {
+				fn(slicePortKey, targetPortNumber, portNumberMap[targetPortNumber])
+			}
+		}
+	}
+}
+
 // buildLBEndpointEntry constructs an LBEndpointEntry from a list of discovery endpoints.
 // It filters endpoints for eligibility, separates IPv4 and IPv6 addresses, and returns
 // an empty LBEndpointEntry if no valid addresses are found.

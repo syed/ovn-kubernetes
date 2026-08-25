@@ -617,6 +617,26 @@ func ServiceInternalTrafficPolicyLocal(service *corev1.Service) bool {
 	return service.Spec.InternalTrafficPolicy != nil && *service.Spec.InternalTrafficPolicy == corev1.ServiceInternalTrafficPolicyLocal
 }
 
+func ServiceHasTrafficDistributionPreferSameZone(service *corev1.Service) bool {
+	if service.Spec.TrafficDistribution == nil {
+		return false
+	}
+	td := *service.Spec.TrafficDistribution
+	return td == corev1.ServiceTrafficDistributionPreferSameZone ||
+		td == corev1.ServiceTrafficDistributionPreferClose
+}
+
+func ServiceHasTrafficDistributionPreferSameNode(service *corev1.Service) bool {
+	if service.Spec.TrafficDistribution == nil {
+		return false
+	}
+	return *service.Spec.TrafficDistribution == corev1.ServiceTrafficDistributionPreferSameNode
+}
+
+func ServiceHasTrafficDistribution(service *corev1.Service) bool {
+	return ServiceHasTrafficDistributionPreferSameZone(service) || ServiceHasTrafficDistributionPreferSameNode(service)
+}
+
 // GetClusterSubnetsWithHostPrefix returns the v4 and v6 cluster subnets, along with their host prefix,
 // in two separate slices
 func GetClusterSubnetsWithHostPrefix() ([]config.CIDRNetworkEntry, []config.CIDRNetworkEntry) {
